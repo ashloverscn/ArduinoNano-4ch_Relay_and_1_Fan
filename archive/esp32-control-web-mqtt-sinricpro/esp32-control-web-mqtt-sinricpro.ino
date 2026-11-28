@@ -13,9 +13,11 @@
 #include <SinricProSwitch.h>
 #include <Capabilities/RangeController.h>
 
-// Single-file custom RangeController device (0-9) for SINRICPRO_5_1_0
+// Single-file custom device supporting PowerStateController (switch) + RangeController (0-9) for SINRICPRO_5_1_0
 class CustomRangeFan : public SinricProDevice,
+                       public SINRICPRO_5_1_0::PowerStateController<CustomRangeFan>,
                        public SINRICPRO_5_1_0::RangeController<CustomRangeFan> {
+  friend class SINRICPRO_5_1_0::PowerStateController<CustomRangeFan>;
   friend class SINRICPRO_5_1_0::RangeController<CustomRangeFan>;
 public:
   CustomRangeFan(const String &deviceId) : SinricProDevice(deviceId, "CustomRangeFan") {}
@@ -111,13 +113,16 @@ bool factoryResetTriggered = false;
 bool apModeActive = false;
 bool sinricInitialized = false;
 bool mdnsStarted = false;
+
+int currentFanSpeed = 0;
 int lastFanSpeed = SINRIC_FAN_DEFAULT_STEP;
-std::map<String, int> globalRangeValues = {{SINRIC_FAN_RANGE_INSTANCE, SINRIC_FAN_DEFAULT_STEP}};
+std::map<String, int> globalRangeValues = {{SINRIC_FAN_RANGE_INSTANCE, 0}};
 CustomRangeFan* sinricFanDevice = nullptr;
 
 // Forward declarations
 void loadConfig();
 void saveConfig(String ssid, String pass, String mdnsName, String srv, int prt, String usr, String pwd, String tCmd, String tState, bool mEnabled, bool sEnabled, String sAppKey, String sAppSecret, String sL1, String sL2, String sL3, String sL4, String sFan, String wUser, String wPass);
+void saveLastFanSpeed(int speedVal);
 void logMessage(const String& msg);
 void handleCommand(const String& cmd);
 void processBufferedSerial(const String& data);
@@ -130,6 +135,8 @@ void setupOTARoutes(bool requireAuth);
 void setupSinricPro();
 void registerConfigAndActionRoutes(bool inAPMode);
 void startMDNS(bool inAPMode);
+void setFanSpeedState(int targetStep, bool syncSinricEvents, bool fromExternalCmd);
+void setFanPowerState(bool turnOn, bool syncSinricEvents, bool fromExternalCmd);
 
 // --- HTML Template (Dashboard) ---
 const char HTML_TEMPLATE[] PROGMEM = R"rawliteral(
@@ -545,16 +552,16 @@ const char CONFIG_PAGE[] PROGMEM = R"rawliteral(
         <label>Sinric App Secret:</label>
         <input type="password" name="sinric_app_secret" id="cfg_sinric_app_secret">
 
-        <label>Light 1 Device ID:</label>
+        <label>Relay / Appliance 1 Device ID:</label>
         <input type="text" name="sinric_light1_id" id="cfg_sinric_l1">
 
-        <label>Light 2 Device ID:</label>
+        <label>Relay / Appliance 2 Device ID:</label>
         <input type="text" name="sinric_light2_id" id="cfg_sinric_l2">
 
-        <label>Light 3 Device ID:</label>
+        <label>Relay / Appliance 3 Device ID:</label>
         <input type="text" name="sinric_light3_id" id="cfg_sinric_l3">
 
-        <label>Light 4 Device ID:</label>
+        <label>Relay / Appliance 4 Device ID:</label>
         <input type="text" name="sinric_light4_id" id="cfg_sinric_l4">
 
         <label>Fan (0-9) Device ID:</label>
@@ -641,6 +648,11 @@ void loadConfig() {
     stored_web_user = preferences.getString("wuser", DEFAULT_WEB_USER);
     stored_web_pass = preferences.getString("wpass", DEFAULT_WEB_PASS);
 
+    lastFanSpeed = preferences.getInt("last_fan", SINRIC_FAN_DEFAULT_STEP);
+    if (lastFanSpeed < 1 || lastFanSpeed > SINRIC_FAN_RANGE_MAX) {
+        lastFanSpeed = SINRIC_FAN_DEFAULT_STEP;
+    }
+
     stored_mdns.trim();
     stored_mdns.toLowerCase();
     if (stored_mdns.length() == 0 || stored_mdns.length() > 32) {
@@ -677,6 +689,14 @@ void saveConfig(String ssid, String pass, String mdnsName, String srv, int prt, 
     preferences.putString("s_fan", sFan);
     preferences.putString("wuser", wUser);
     preferences.putString("wpass", wPass);
+    preferences.end();
+}
+
+void saveLastFanSpeed(int speedVal) {
+    if (speedVal < 1 || speedVal > SINRIC_FAN_RANGE_MAX) return;
+    lastFanSpeed = speedVal;
+    preferences.begin("config", false);
+    preferences.putInt("last_fan", lastFanSpeed);
     preferences.end();
 }
 
@@ -729,40 +749,101 @@ void logMessage(const String& msg) {
     webSocket.broadcastTXT(output);
 }
 
+// --- Fan State Helpers (0 = OFF, 1..9 = Speed + ON, preserves last non-zero speed) ---
+void setFanSpeedState(int targetStep, bool syncSinricEvents, bool fromExternalCmd) {
+    int fanStep = constrain(targetStep, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
+
+    if (fanStep > 0) {
+        saveLastFanSpeed(fanStep);
+    } else if (currentFanSpeed > 0) {
+        saveLastFanSpeed(currentFanSpeed);
+    }
+
+    currentFanSpeed = fanStep;
+    globalRangeValues[SINRIC_FAN_RANGE_INSTANCE] = fanStep;
+
+    logMessage("[Fan]: Speed set to " + String(fanStep) + " (Saved last speed: " + String(lastFanSpeed) + ")");
+
+    if (!fromExternalCmd) {
+        handleCommand("DIMMER:" + String(fanStep));
+    }
+
+    if (syncSinricEvents && sinricFanDevice != nullptr && sinric_enabled && sinricInitialized && WiFi.status() == WL_CONNECTED) {
+        sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, fanStep);
+        sinricFanDevice->sendPowerStateEvent(fanStep > 0);
+    }
+}
+
+void setFanPowerState(bool turnOn, bool syncSinricEvents, bool fromExternalCmd) {
+    if (!turnOn) {
+        if (currentFanSpeed > 0) {
+            saveLastFanSpeed(currentFanSpeed);
+        }
+        currentFanSpeed = 0;
+        globalRangeValues[SINRIC_FAN_RANGE_INSTANCE] = 0;
+
+        logMessage("[Fan]: Power OFF -> Dimmer 0 (Saved last speed: " + String(lastFanSpeed) + ")");
+        if (!fromExternalCmd) {
+            handleCommand("DIMMER:0");
+        }
+        if (syncSinricEvents && sinricFanDevice != nullptr && sinric_enabled && sinricInitialized && WiFi.status() == WL_CONNECTED) {
+            sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, 0);
+            sinricFanDevice->sendPowerStateEvent(false);
+        }
+    } else {
+        int restoreStep = (lastFanSpeed >= 1 && lastFanSpeed <= SINRIC_FAN_RANGE_MAX) ? lastFanSpeed : SINRIC_FAN_DEFAULT_STEP;
+        currentFanSpeed = restoreStep;
+        globalRangeValues[SINRIC_FAN_RANGE_INSTANCE] = restoreStep;
+
+        logMessage("[Fan]: Power ON -> Restored Dimmer " + String(restoreStep));
+        if (!fromExternalCmd) {
+            handleCommand("DIMMER:" + String(restoreStep));
+        }
+        if (syncSinricEvents && sinricFanDevice != nullptr && sinric_enabled && sinricInitialized && WiFi.status() == WL_CONNECTED) {
+            sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, restoreStep);
+            sinricFanDevice->sendPowerStateEvent(true);
+        }
+    }
+}
+
 // --- SinricPro Callbacks & Setup ---
-bool onSinricLightPowerState(const String &deviceId, bool &state) {
+bool onSinricRelayPowerState(const String &deviceId, bool &state) {
     for (int i = 0; i < 4; i++) {
         if (sinric_light_ids[i].length() > 0 && deviceId == sinric_light_ids[i]) {
             String cmd = "POWER" + String(i + 1) + (state ? " ON" : " OFF");
             handleCommand(cmd);
-            SinricProSwitch &lightDev = SinricPro[sinric_light_ids[i]];
-            lightDev.sendPowerStateEvent(state);
+            SinricProSwitch &relayDev = SinricPro[sinric_light_ids[i]];
+            relayDev.sendPowerStateEvent(state);
             return true;
         }
     }
     return false;
 }
 
-void applyFanStep(const String &deviceId, const String &instance, int rawValue) {
-    int fanStep = constrain(rawValue, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
-    globalRangeValues[instance] = fanStep;
-    if (fanStep > 0) {
-        lastFanSpeed = fanStep;
-    }
-    logMessage("[Device: " + deviceId + "]: Value for \"" + instance + "\" set to " + String(fanStep));
-    handleCommand("DIMMER:" + String(fanStep));
+bool onSinricFanPowerState(const String &deviceId, bool &state) {
+    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
+
+    setFanPowerState(state, false, false);
+    state = (currentFanSpeed > 0);
 
     if (sinricFanDevice != nullptr) {
-        sinricFanDevice->sendRangeValueEvent(instance, fanStep);
+        sinricFanDevice->sendPowerStateEvent(state);
+        sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, currentFanSpeed);
     }
+    return true;
 }
 
 bool onSinricFanRangeValue(const String &deviceId, const String &instance, int &rangeValue) {
     if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
     if (instance != SINRIC_FAN_RANGE_INSTANCE) return false;
 
-    applyFanStep(deviceId, instance, rangeValue);
-    rangeValue = globalRangeValues[instance];
+    setFanSpeedState(rangeValue, false, false);
+    rangeValue = currentFanSpeed;
+
+    if (sinricFanDevice != nullptr) {
+        sinricFanDevice->sendRangeValueEvent(instance, currentFanSpeed);
+        sinricFanDevice->sendPowerStateEvent(currentFanSpeed > 0);
+    }
     return true;
 }
 
@@ -770,10 +851,14 @@ bool onSinricFanAdjustRangeValue(const String &deviceId, const String &instance,
     if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
     if (instance != SINRIC_FAN_RANGE_INSTANCE) return false;
 
-    int baseVal = globalRangeValues.count(instance) ? globalRangeValues[instance] : SINRIC_FAN_DEFAULT_STEP;
-    int nextVal = baseVal + valueDelta;
-    applyFanStep(deviceId, instance, nextVal);
-    valueDelta = globalRangeValues[instance];
+    int nextVal = currentFanSpeed + valueDelta;
+    setFanSpeedState(nextVal, false, false);
+    valueDelta = currentFanSpeed;
+
+    if (sinricFanDevice != nullptr) {
+        sinricFanDevice->sendRangeValueEvent(instance, currentFanSpeed);
+        sinricFanDevice->sendPowerStateEvent(currentFanSpeed > 0);
+    }
     return true;
 }
 
@@ -786,19 +871,24 @@ void setupSinricPro() {
 
     for (int i = 0; i < 4; i++) {
         if (sinric_light_ids[i].length() > 0) {
-            SinricProSwitch &lightDev = SinricPro[sinric_light_ids[i]];
-            lightDev.onPowerState(onSinricLightPowerState);
+            SinricProSwitch &relayDev = SinricPro[sinric_light_ids[i]];
+            relayDev.onPowerState(onSinricRelayPowerState);
         }
     }
 
     if (sinric_fan_id.length() > 0) {
         sinricFanDevice = &reinterpret_cast<SinricProHelper&>(SinricPro).registerDevice<CustomRangeFan>(sinric_fan_id);
+        sinricFanDevice->onPowerState(onSinricFanPowerState);
         sinricFanDevice->onRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanRangeValue);
         sinricFanDevice->onAdjustRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanAdjustRangeValue);
     }
 
     SinricPro.onConnected([]() {
         logMessage(">> SinricPro Connected!");
+        if (sinricFanDevice != nullptr) {
+            sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, currentFanSpeed);
+            sinricFanDevice->sendPowerStateEvent(currentFanSpeed > 0);
+        }
     });
     SinricPro.onDisconnected([]() {
         logMessage(">> SinricPro Disconnected!");
@@ -806,7 +896,7 @@ void setupSinricPro() {
 
     SinricPro.begin(sinric_app_key, sinric_app_secret);
     sinricInitialized = true;
-    logMessage(">> SinricPro initialized.");
+    logMessage(">> SinricPro initialized (4 Relays + Fan Power/Range).");
 }
 
 // --- Continuous Non-Blocking Wi-Fi Reconnection & 10-Min AP Fallback ---
@@ -1150,6 +1240,19 @@ void handleCommand(const String& cmd) {
     String trimmedCmd = cmd;
     trimmedCmd.trim();
 
+    String upperCmd = trimmedCmd;
+    upperCmd.toUpperCase();
+    if (upperCmd.startsWith("DIMMER:")) {
+        int val = upperCmd.substring(7).toInt();
+        setFanSpeedState(val, true, true);
+    } else if (upperCmd == "FAN ON") {
+        setFanPowerState(true, true, true);
+        return;
+    } else if (upperCmd == "FAN OFF") {
+        setFanPowerState(false, true, true);
+        return;
+    }
+
     JsonDocument cmdDoc;
     cmdDoc["command"] = trimmedCmd;
     String pubPayload;
@@ -1181,6 +1284,21 @@ void processBufferedSerial(const String& data) {
             JsonDocument doc;
             DeserializationError error = deserializeJson(doc, line);
             if (!error) {
+                if (doc.containsKey("Dimmer")) {
+                    int dimVal = doc["Dimmer"].as<int>();
+                    dimVal = constrain(dimVal, SINRIC_FAN_RANGE_MIN, SINRIC_FAN_RANGE_MAX);
+                    if (dimVal > 0) {
+                        saveLastFanSpeed(dimVal);
+                    } else if (currentFanSpeed > 0) {
+                        saveLastFanSpeed(currentFanSpeed);
+                    }
+                    currentFanSpeed = dimVal;
+                    globalRangeValues[SINRIC_FAN_RANGE_INSTANCE] = dimVal;
+                    if (sinricFanDevice != nullptr && sinric_enabled && sinricInitialized && WiFi.status() == WL_CONNECTED) {
+                        sinricFanDevice->sendRangeValueEvent(SINRIC_FAN_RANGE_INSTANCE, dimVal);
+                        sinricFanDevice->sendPowerStateEvent(dimVal > 0);
+                    }
+                }
                 webSocket.broadcastTXT(line);
                 if (mqtt_enabled && mqttClient.connected()) {
                     mqttClient.publish(mqtt_topic_state.c_str(), line.c_str());
