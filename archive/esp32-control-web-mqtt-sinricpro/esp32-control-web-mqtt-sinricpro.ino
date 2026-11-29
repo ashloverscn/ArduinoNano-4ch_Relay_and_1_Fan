@@ -14,6 +14,11 @@
 #include <Capabilities/PowerStateController.h>
 #include <Capabilities/RangeController.h>
 
+extern int currentFanSpeed;
+extern const char* SINRIC_FAN_RANGE_INSTANCE;
+void logMessage(const String& msg);
+void setFanSpeedState(int targetStep, bool syncSinricEvents, bool fromExternalCmd);
+
 // Single-file custom device supporting PowerStateController (switch) + RangeController (0-9) for SINRICPRO_5_0_0
 class CustomRangeFan : public SinricProDevice,
                        public SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>,
@@ -22,6 +27,42 @@ class CustomRangeFan : public SinricProDevice,
   friend class SINRICPRO_5_0_0::RangeController<CustomRangeFan>;
 public:
   CustomRangeFan(const String &deviceId) : SinricProDevice(deviceId, "CustomRangeFan") {}
+
+  bool handleRequest(SINRICPRO_5_0_0::SinricProRequest &request) override {
+    String inst = request.instance.length() > 0 ? request.instance : String(SINRIC_FAN_RANGE_INSTANCE);
+
+    if (request.action == "setRangeValue") {
+      int val = request.request_value["rangeValue"] | 0;
+      logMessage("[Sinric Hardcoded setRangeValue] inst=" + request.instance + " val=" + String(val));
+
+      setFanSpeedState(val, false, false);
+      request.response_value["rangeValue"] = currentFanSpeed;
+
+      this->sendRangeValueEvent(inst, currentFanSpeed);
+      this->sendPowerStateEvent(currentFanSpeed > 0);
+      return true;
+    }
+
+    if (request.action == "adjustRangeValue") {
+      int delta = request.request_value["rangeValueDelta"] | 0;
+      logMessage("[Sinric Hardcoded adjustRangeValue] inst=" + request.instance + " delta=" + String(delta));
+
+      setFanSpeedState(currentFanSpeed + delta, false, false);
+      request.response_value["rangeValue"] = currentFanSpeed;
+
+      this->sendRangeValueEvent(inst, currentFanSpeed);
+      this->sendPowerStateEvent(currentFanSpeed > 0);
+      return true;
+    }
+
+    if (SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>::handlePowerStateController(request)) {
+      return true;
+    }
+    if (SINRICPRO_5_0_0::RangeController<CustomRangeFan>::handleRangeController(request)) {
+      return true;
+    }
+    return SinricProDevice::handleRequest(request);
+  }
 };
 
 // Helper to invoke protected SinricProClass::add<T>() from a single .ino file
@@ -124,7 +165,6 @@ CustomRangeFan* sinricFanDevice = nullptr;
 void loadConfig();
 void saveConfig(String ssid, String pass, String mdnsName, String srv, int prt, String usr, String pwd, String tCmd, String tState, bool mEnabled, bool sEnabled, String sAppKey, String sAppSecret, String sL1, String sL2, String sL3, String sL4, String sFan, String wUser, String wPass);
 void saveLastFanSpeed(int speedVal);
-void logMessage(const String& msg);
 void handleCommand(const String& cmd);
 void processBufferedSerial(const String& data);
 void reconnectMQTT();
@@ -136,7 +176,6 @@ void setupOTARoutes(bool requireAuth);
 void setupSinricPro();
 void registerConfigAndActionRoutes(bool inAPMode);
 void startMDNS(bool inAPMode);
-void setFanSpeedState(int targetStep, bool syncSinricEvents, bool fromExternalCmd);
 void setFanPowerState(bool turnOn, bool syncSinricEvents, bool fromExternalCmd);
 
 // --- HTML Template (Dashboard) ---
@@ -837,7 +876,6 @@ bool onSinricFanPowerState(const String &deviceId, bool &state) {
 bool onSinricFanRangeValue(const String &deviceId, const String &instance, int &rangeValue) {
     if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
     logMessage("[Sinric Range] id=" + deviceId + " inst=" + instance + " val=" + String(rangeValue));
-    if (instance != SINRIC_FAN_RANGE_INSTANCE) return false;
 
     setFanSpeedState(rangeValue, false, false);
     rangeValue = currentFanSpeed;
@@ -852,7 +890,6 @@ bool onSinricFanRangeValue(const String &deviceId, const String &instance, int &
 bool onSinricFanAdjustRangeValue(const String &deviceId, const String &instance, int &valueDelta) {
     if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
     logMessage("[Sinric AdjustRange] id=" + deviceId + " inst=" + instance + " delta=" + String(valueDelta));
-    if (instance != SINRIC_FAN_RANGE_INSTANCE) return false;
 
     int nextVal = currentFanSpeed + valueDelta;
     setFanSpeedState(nextVal, false, false);
@@ -882,7 +919,9 @@ void setupSinricPro() {
     if (sinric_fan_id.length() > 0) {
         sinricFanDevice = &reinterpret_cast<SinricProHelper&>(SinricPro).registerDevice<CustomRangeFan>(sinric_fan_id);
         sinricFanDevice->onPowerState(onSinricFanPowerState);
+        sinricFanDevice->onRangeValue("", onSinricFanRangeValue);
         sinricFanDevice->onRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanRangeValue);
+        sinricFanDevice->onAdjustRangeValue("", onSinricFanAdjustRangeValue);
         sinricFanDevice->onAdjustRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanAdjustRangeValue);
     }
 
@@ -899,7 +938,7 @@ void setupSinricPro() {
 
     SinricPro.begin(sinric_app_key, sinric_app_secret);
     sinricInitialized = true;
-    logMessage(">> SinricPro 5.0.0 initialized (4 Relays + Fan Power/Range).");
+    logMessage(">> SinricPro 5.0.0 initialized (4 Relays + Hardcoded Fan Power/Range).");
 }
 
 // --- Continuous Non-Blocking Wi-Fi Reconnection & 10-Min AP Fallback ---
