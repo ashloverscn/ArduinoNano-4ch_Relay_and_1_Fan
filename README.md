@@ -10,6 +10,13 @@ A professional, feature-rich hybrid home automation firmware suite built around 
 
 ---
 
+## 📞 Contact & Support
+
+* **WhatsApp:** [+917278963247](https://wa.me/917278963247)
+* **Phone:** `+917278963247`
+
+---
+
 ## ⚡ HIGH VOLTAGE SAFETY WARNING
 
 > **DANGER: AC MAINS VOLTAGE (110V / 220V / 230V) IS PRESENT ON THIS BOARD!**
