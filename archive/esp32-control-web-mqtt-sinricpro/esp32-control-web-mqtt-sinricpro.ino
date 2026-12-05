@@ -14,6 +14,7 @@
 #include <Capabilities/PowerStateController.h>
 #include <Capabilities/RangeController.h>
 #include <Capabilities/PowerLevelController.h>
+#include <Capabilities/ModeController.h>
 
 extern int currentFanSpeed;
 extern bool fanSwitchOn;
@@ -26,6 +27,7 @@ extern bool pendingSinricRangeSync;
 extern bool pendingSinricPowerLevelSync;
 extern String pendingSinricRangeInstance;
 extern const char* SINRIC_FAN_RANGE_INSTANCE;
+extern const char* SINRIC_FAN_MODE_INSTANCE;
 extern const int SINRIC_FAN_RANGE_MIN;
 extern const int SINRIC_FAN_RANGE_MAX;
 extern const int SINRIC_FAN_DEFAULT_STEP;
@@ -77,10 +79,12 @@ int mapStepToPowerLevel(int stepVal) {
 class CustomRangeFan : public SinricProDevice,
                        public SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>,
                        public SINRICPRO_5_0_0::RangeController<CustomRangeFan>,
-                       public SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan> {
+                       public SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan>,
+                       public SINRICPRO_5_0_0::ModeController<CustomRangeFan> {
   friend class SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>;
   friend class SINRICPRO_5_0_0::RangeController<CustomRangeFan>;
   friend class SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan>;
+  friend class SINRICPRO_5_0_0::ModeController<CustomRangeFan>;
 public:
   CustomRangeFan(const String &deviceId) : SinricProDevice(deviceId, "CustomRangeFan") {}
 
@@ -153,6 +157,21 @@ public:
       return true;
     }
 
+    if (request.action == "setMode") {
+      String modeInst = request.instance.length() > 0 ? request.instance : String(SINRIC_FAN_MODE_INSTANCE);
+      String modeVal = request.request_value["mode"].is<const char*>()
+                           ? String(request.request_value["mode"].as<const char*>())
+                           : sinric_fan_mode;
+      modeVal.trim();
+      modeVal.toLowerCase();
+      if (modeVal == "dimmer" || modeVal == "fan") {
+        sinric_fan_mode = modeVal;
+      }
+      logMessage("[Sinric Hardcoded setMode] inst=" + modeInst + " mode=" + sinric_fan_mode);
+      request.response_value["mode"] = sinric_fan_mode;
+      return true;
+    }
+
     if (SINRICPRO_5_0_0::PowerStateController<CustomRangeFan>::handlePowerStateController(request)) {
       return true;
     }
@@ -160,6 +179,9 @@ public:
       return true;
     }
     if (SINRICPRO_5_0_0::PowerLevelController<CustomRangeFan>::handlePowerLevelController(request)) {
+      return true;
+    }
+    if (SINRICPRO_5_0_0::ModeController<CustomRangeFan>::handleModeController(request)) {
       return true;
     }
     return SinricProDevice::handleRequest(request);
@@ -200,6 +222,7 @@ const char* DEFAULT_SINRIC_LIGHT4_ID = "6b087b5a814fdde88978ef40";
 const char* DEFAULT_SINRIC_FAN_ID = "6b08870e7d04ce9fd669007d";
 const char* DEFAULT_SINRIC_FAN_MODE = "fan";
 const char* SINRIC_FAN_RANGE_INSTANCE = "rangeInstance1";
+const char* SINRIC_FAN_MODE_INSTANCE = "modeInstance1";
 const int   SINRIC_FAN_RANGE_MIN = 0;
 const int   SINRIC_FAN_RANGE_MAX = 9;
 const int   SINRIC_FAN_DEFAULT_STEP = 5;
@@ -265,6 +288,7 @@ int lastFanSpeed = SINRIC_FAN_DEFAULT_STEP;
 int currentDimmerPercent = 0;
 int lastDimmerPercent = 50;
 std::map<String, int> globalRangeValues = {{SINRIC_FAN_RANGE_INSTANCE, 0}};
+std::map<String, String> globalModeValues = {{SINRIC_FAN_MODE_INSTANCE, DEFAULT_SINRIC_FAN_MODE}};
 CustomRangeFan* sinricFanDevice = nullptr;
 
 // --- Deferred SinricPro Event Sync State ---
@@ -1198,6 +1222,22 @@ bool onSinricFanPowerLevel(const String &deviceId, int &powerLevel) {
     return true;
 }
 
+bool onSinricFanSetMode(const String &deviceId, const String &instance, String &mode) {
+    if (sinric_fan_id.length() == 0 || deviceId != sinric_fan_id) return false;
+    String mInst = instance.length() > 0 ? instance : String(SINRIC_FAN_MODE_INSTANCE);
+    logMessage("[Sinric Mode] id=" + deviceId + " inst=" + mInst + " mode=" + mode);
+
+    String cleaned = mode;
+    cleaned.trim();
+    cleaned.toLowerCase();
+    if (cleaned == "dimmer" || cleaned == "fan") {
+        sinric_fan_mode = cleaned;
+    }
+    globalModeValues[mInst] = sinric_fan_mode;
+    mode = sinric_fan_mode;
+    return true;
+}
+
 void setupSinricPro() {
     if (!sinric_enabled || sinricInitialized) return;
     if (sinric_app_key.length() == 0 || sinric_app_secret.length() == 0) {
@@ -1220,6 +1260,8 @@ void setupSinricPro() {
         sinricFanDevice->onAdjustRangeValue("", onSinricFanAdjustRangeValue);
         sinricFanDevice->onAdjustRangeValue(SINRIC_FAN_RANGE_INSTANCE, onSinricFanAdjustRangeValue);
         sinricFanDevice->onPowerLevel(onSinricFanPowerLevel);
+        sinricFanDevice->onSetMode("", onSinricFanSetMode);
+        sinricFanDevice->onSetMode(SINRIC_FAN_MODE_INSTANCE, onSinricFanSetMode);
     }
 
     SinricPro.onConnected([]() {
