@@ -714,6 +714,7 @@ void enterAPMode() {
     // Initialize mDNS in AP Mode too
     if (MDNS.begin(stored_mdns.c_str())) {
         logMessage(">> mDNS responder started in AP mode: http://" + stored_mdns + ".local");
+        logMessage(">> AP IP: " + WiFi.softAPIP().toString());
     }
 
     webSocket.close();
@@ -961,8 +962,10 @@ void setup() {
 
     // --- mDNS Start Initialization in Normal Mode ---
     if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("");
         if (MDNS.begin(stored_mdns.c_str())) {
-            Serial.println(">> mDNS responder started: http://" + stored_mdns + ".local");
+            Serial.println(">> HOST: http://" + stored_mdns + ".local");
+            Serial.println(">> IP: " + WiFi.localIP().toString());
         } else {
             Serial.println(">> Error setting up MDNS responder!");
         }
